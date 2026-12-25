@@ -1,0 +1,216 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build
+        run: |
+          mkdir -p src out
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="wav.player" android:versionCode="1" android:versionName="1.0">
+            <application android:label="WAV Player"
+                android:icon="@android:drawable/ic_media_play"
+                android:theme="@android:style/Theme.Material">
+              <activity android:name="wav.player.Main" android:exported="true"
+                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > src/Main.java <<'EOF'
+          package wav.player;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.media.MediaPlayer;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.OpenableColumns;
+          import android.widget.*;
+          import java.util.ArrayList;
+
+          public class Main extends Activity {
+            final ArrayList<String> uris = new ArrayList<>();
+            final ArrayList<String> names = new ArrayList<>();
+            final Handler timer = new Handler(Looper.getMainLooper());
+            ArrayAdapter<String> adapter;
+            MediaPlayer mp;
+            SeekBar bar;
+            TextView title;
+            Button playBtn;
+            int cur = -1;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setPadding(32, 32, 32, 32);
+
+              Button add = new Button(this);
+              add.setText("Add files");
+              add.setOnClickListener(v -> pick());
+              root.addView(add);
+
+              ListView list = new ListView(this);
+              adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, names);
+              list.setAdapter(adapter);
+              list.setOnItemClickListener((p, v, i, id) -> play(i));
+              list.setOnItemLongClickListener((p, v, i, id) -> { remove(i); return true; });
+              root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+
+              title = new TextView(this);
+              title.setText("Tap a file to play. Hold to remove it.");
+              root.addView(title);
+
+              bar = new SeekBar(this);
+              bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(SeekBar s, int pos, boolean user) {
+                  if (user && mp != null) mp.seekTo(pos);
+                }
+                public void onStartTrackingTouch(SeekBar s) {}
+                public void onStopTrackingTouch(SeekBar s) {}
+              });
+              root.addView(bar);
+
+              LinearLayout row = new LinearLayout(this);
+              button(row, "Prev").setOnClickListener(v -> play(cur - 1));
+              playBtn = button(row, "Play");
+              playBtn.setOnClickListener(v -> toggle());
+              button(row, "Next").setOnClickListener(v -> play(cur + 1));
+              root.addView(row);
+              setContentView(root);
+
+              String saved = getPreferences(0).getString("uris", "");
+              for (String u : saved.split("\n")) if (!u.isEmpty()) addTrack(u);
+              tick();
+            }
+
+            Button button(LinearLayout row, String text) {
+              Button b = new Button(this);
+              b.setText(text);
+              row.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
+              return b;
+            }
+
+            void pick() {
+              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+              i.addCategory(Intent.CATEGORY_OPENABLE);
+              i.setType("audio/*");
+              i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+              startActivityForResult(i, 1);
+            }
+
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              super.onActivityResult(req, res, data);
+              if (res != RESULT_OK || data == null) return;
+              if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++)
+                  keep(data.getClipData().getItemAt(i).getUri());
+              } else if (data.getData() != null) {
+                keep(data.getData());
+              }
+              save();
+            }
+
+            void keep(Uri u) {
+              try {
+                getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              } catch (Exception e) { }
+              if (!uris.contains(u.toString())) addTrack(u.toString());
+            }
+
+            void addTrack(String u) {
+              String name = "Unknown file";
+              try (Cursor c = getContentResolver().query(Uri.parse(u),
+                  new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+              } catch (Exception e) { }
+              uris.add(u);
+              names.add(name);
+              adapter.notifyDataSetChanged();
+            }
+
+            void remove(int i) {
+              if (i == cur) { stop(); cur = -1; title.setText("Tap a file to play."); }
+              else if (i < cur) cur--;
+              uris.remove(i);
+              names.remove(i);
+              adapter.notifyDataSetChanged();
+              save();
+            }
+
+            void save() {
+              getPreferences(0).edit().putString("uris", String.join("\n", uris)).apply();
+            }
+
+            void play(int i) {
+              if (i < 0 || i >= uris.size()) return;
+              stop();
+              cur = i;
+              title.setText(names.get(i));
+              try {
+                mp = new MediaPlayer();
+                mp.setDataSource(this, Uri.parse(uris.get(i)));
+                mp.setOnErrorListener((m, a, b) -> true);
+                mp.prepare();
+                mp.setOnCompletionListener(m -> play(cur + 1));
+                bar.setMax(mp.getDuration());
+                mp.start();
+              } catch (Exception e) {
+                stop();
+                title.setText("Can't play " + names.get(i));
+              }
+            }
+
+            void toggle() {
+              if (mp == null) play(Math.max(cur, 0));
+              else if (mp.isPlaying()) mp.pause();
+              else mp.start();
+            }
+
+            void stop() {
+              if (mp != null) { mp.release(); mp = null; }
+              bar.setProgress(0);
+            }
+
+            void tick() {
+              boolean on = mp != null && mp.isPlaying();
+              playBtn.setText(on ? "Pause" : "Play");
+              if (on) bar.setProgress(mp.getCurrentPosition());
+              timer.postDelayed(this::tick, 300);
+            }
+
+            @Override protected void onDestroy() {
+              timer.removeCallbacksAndMessages(null);
+              stop();
+              super.onDestroy();
+            }
+          }
+          EOF
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          JAR=$(ls "$ANDROID_HOME"/platforms/*/android.jar | sort -V | tail -1)
+          "$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml \
+            --min-sdk-version 26 --target-sdk-version 34 -o raw.apk
+          javac --release 11 -cp "$JAR" -d out src/Main.java
+          "$BT/d8" --lib "$JAR" --min-api 26 --output . $(find out -name '*.class')
+          zip -j raw.apk classes.dex
+          "$BT/zipalign" -f 4 raw.apk wav-player.apk
+          keytool -genkeypair -keystore key.jks -storepass android -keypass android \
+            -alias app -keyalg RSA -validity 10000 -dname "CN=WAV Player"
+          "$BT/apksigner" sign --ks key.jks --ks-pass pass:android wav-player.apk
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "build-${{ github.run_number }}" wav-player.apk --title "WAV Player ${{ github.run_number }}" --notes "Tap wav-player.apk to download"
